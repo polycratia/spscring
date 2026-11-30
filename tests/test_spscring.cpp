@@ -66,6 +66,33 @@ void a_full_queue_refuses() {
     CHECK(!q.try_push(100));
 }
 
+// One is a power of two, so it is a capacity the ring accepts, and it is the
+// one where the mask is zero and empty and full are one element apart. Every
+// entry point has to agree about that, including the batches.
+void the_smallest_capacity_is_one_slot() {
+    spscring::ring<int, 1> q;
+    CHECK(q.capacity() == 1);
+    CHECK(q.empty());
+    CHECK(!q.full());
+
+    CHECK(q.try_push(1));
+    CHECK(q.full());
+    CHECK(q.size() == 1);
+    CHECK(!q.try_push(2));
+
+    const int values[] = {2, 3, 4};
+    CHECK(q.try_push_n(std::begin(values), 3) == 0);  // no room for any of them
+    CHECK(q.try_pop() == 1);
+    CHECK(q.empty());
+
+    CHECK(q.try_push_n(std::begin(values), 3) == 1);  // asked for three, took one
+    int out[3] = {};
+    CHECK(q.try_pop_n(out, 3) == 1);
+    CHECK(out[0] == 2);
+    CHECK(q.empty());
+    CHECK(q.try_pop_n(out, 3) == 0);
+}
+
 // The indices count forever and are masked at use, so the queue has to survive
 // far more pushes than it has slots.
 void it_wraps_many_times() {
@@ -203,6 +230,31 @@ void an_element_lives_from_push_to_pop() {
     CHECK(tracked::live == 0);  // destroying a queue destroys what is in it
 }
 
+// try_pop_n runs ~T() on every slot it empties, exactly as try_pop does, so a
+// batch pop hands the elements over and leaves nothing alive behind them. An
+// implementation that only advanced read_ would pass every ordering test here
+// and leak an element per pop.
+void a_batch_pop_destroys_every_slot_it_empties() {
+    tracked::live = 0;
+    {
+        spscring::ring<tracked, 4> q;
+        for (int i = 0; i < 4; ++i) CHECK(q.try_push(tracked{i}));
+        CHECK(tracked::live == 4);
+
+        {
+            std::vector<tracked> taken;
+            taken.reserve(3);
+            CHECK(q.try_pop_n(std::back_inserter(taken), 3) == 3);
+            CHECK(taken.size() == 3);
+            CHECK(taken.size() == 3 && taken[0].value == 0 && taken[2].value == 2);
+            CHECK(tracked::live == 4);  // three in hand and one still queued
+        }
+        CHECK(tracked::live == 1);  // the slots were emptied, not merely handed over
+        CHECK(q.size() == 1);
+    }
+    CHECK(tracked::live == 0);
+}
+
 // Nothing in the queue default-constructs a T, so a type without a default
 // constructor is a type the queue can carry.
 struct no_default {
@@ -338,6 +390,46 @@ void a_full_queue_returns_zero_from_a_batch_push() {
     CHECK(q.try_pop_n(out, 4) == 0);
 }
 
+// The batch functions do their index arithmetic themselves - a free count, a
+// clamp, and one store of write_ + count - so the wrap of the counter has to
+// fall inside a batch at least once. Two short of 2^64, a batch of four covers
+// slots 2, 3, 0 and 1 and leaves write_ at 2 while read_ is still just below
+// the wrap: both the array and the counter turn over inside the one store.
+void a_batch_straddles_the_counter_wrap() {
+    using small_ring = spscring::ring<int, 4>;
+    constexpr std::size_t start = SIZE_MAX - 1;
+
+    small_ring q;
+    spscring::detail::test_access<small_ring>::start_indices_at(q, start);
+    CHECK(q.empty());
+
+    const int up_to_the_wrap[] = {10, 11};
+    CHECK(q.try_push_n(std::begin(up_to_the_wrap), 2) == 2);
+    CHECK(q.size() == 2);  // write_ is exactly 0 now and read_ is SIZE_MAX - 1
+
+    const int past_the_wrap[] = {12, 13};
+    CHECK(q.try_push_n(std::begin(past_the_wrap), 2) == 2);
+    CHECK(q.size() == 4);
+    CHECK(q.full());
+    CHECK(q.try_push_n(std::begin(past_the_wrap), 2) == 0);  // full reads the same either side
+
+    const int expected[] = {10, 11, 12, 13};
+    std::vector<int> out;
+    CHECK(q.try_pop_n(std::back_inserter(out), 4) == 4);
+    CHECK(out.size() == 4);
+    for (std::size_t i = 0; i < 4; ++i) CHECK(i < out.size() && out[i] == expected[i]);
+    CHECK(q.empty());
+
+    // Both indices are past the wrap, and the queue is an ordinary one again.
+    const int after[] = {20, 21, 22};
+    CHECK(q.try_push_n(std::begin(after), 3) == 3);
+    out.clear();
+    CHECK(q.try_pop_n(std::back_inserter(out), 3) == 3);
+    CHECK(out.size() == 3);
+    for (std::size_t i = 0; i < 3; ++i) CHECK(i < out.size() && out[i] == after[i]);
+    CHECK(q.empty());
+}
+
 // A copy constructor that runs out of permission on its third use, so a test
 // can ask what a half-built batch left behind.
 int construction_budget = 0;
@@ -393,6 +485,39 @@ void a_throwing_construction_leaves_the_batch_unpublished() {
     CHECK(brittle::live == 0);
 }
 
+// The first element of the batch is the edge of that path: there is nothing to
+// unwind, and the loop that destroys what was built must run zero times rather
+// than once on a count that has just gone round to SIZE_MAX.
+void a_construction_that_throws_at_once_builds_nothing() {
+    brittle::live = 0;
+    {
+        spscring::ring<brittle, 8> q;
+        std::vector<brittle> source;
+        source.reserve(3);
+        for (int i = 0; i < 3; ++i) source.emplace_back(i);
+        CHECK(brittle::live == 3);
+
+        construction_budget = 0;  // the first construction throws
+        bool threw = false;
+        try {
+            const std::size_t pushed = q.try_push_n(source.begin(), 3);
+            CHECK(pushed == 0);  // not reached
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(q.empty());
+        CHECK(brittle::live == 3);  // nothing was built, so nothing was destroyed
+        CHECK(!q.try_pop().has_value());
+
+        construction_budget = 3;
+        CHECK(q.try_push_n(source.begin(), 3) == 3);
+        CHECK(q.size() == 3);
+        CHECK(brittle::live == 6);
+    }
+    CHECK(brittle::live == 0);
+}
+
 // An output iterator that runs out of permission, so a test can ask which
 // elements the queue has given up by the time the handover throws.
 int handovers_allowed = 0;
@@ -440,6 +565,35 @@ void a_throwing_handover_releases_only_what_was_taken() {
     CHECK(q.size() == 3);  // the two handed over are gone, the third still queued
     CHECK(q.try_pop() == 2);
     CHECK(q.size() == 2);
+}
+
+// The other edge of the same path: a handover that throws on the first element
+// releases nothing at all. The store on the way out is to the index the
+// consumer already had, so the whole batch is still queued and still in order,
+// and the caller holds nothing it will be handed a second time.
+void a_handover_that_throws_at_once_releases_nothing() {
+    spscring::ring<int, 8> q;
+    const int values[] = {0, 1, 2};
+    CHECK(q.try_push_n(std::begin(values), 3) == 3);
+
+    std::vector<int> taken;
+    handovers_allowed = 0;
+    bool threw = false;
+    try {
+        const std::size_t popped = q.try_pop_n(brittle_sink{&taken}, 3);
+        CHECK(popped == 0);  // not reached
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(taken.empty());
+    CHECK(q.size() == 3);
+
+    handovers_allowed = 3;
+    CHECK(q.try_pop_n(brittle_sink{&taken}, 3) == 3);
+    CHECK(taken.size() == 3);
+    for (std::size_t i = 0; i < 3; ++i) CHECK(i < taken.size() && taken[i] == values[i]);
+    CHECK(q.empty());
 }
 
 // The test that matters, and the one people skip: two real threads, every
@@ -567,6 +721,42 @@ void a_tiny_queue_still_carries_everything() {
     CHECK(ordered);
 }
 
+// The batch functions on a queue with one slot: every call moves exactly one
+// element, so the producer and the consumer hand the single slot back and forth
+// and the clamp on the free count is exercised on every push.
+void a_one_slot_queue_carries_batches() {
+    constexpr int total = 20000;
+    spscring::ring<std::uint32_t, 1> q;
+
+    std::thread producer([&] {
+        for (int i = 0; i < total; ++i) {
+            const std::uint32_t value = static_cast<std::uint32_t>(i);
+            const std::uint32_t batch[] = {value, value + 1, value + 2};
+            while (q.try_push_n(std::begin(batch), 3) == 0) std::this_thread::yield();
+        }
+    });
+
+    int received = 0;
+    bool ordered = true;
+    std::vector<std::uint32_t> out;
+    while (received < total) {
+        out.clear();
+        const std::size_t got = q.try_pop_n(std::back_inserter(out), 4);
+        if (got == 0) {
+            std::this_thread::yield();
+            continue;
+        }
+        if (got != 1) ordered = false;  // one slot can hand back only one element
+        if (out[0] != static_cast<std::uint32_t>(received)) ordered = false;
+        ++received;
+    }
+    producer.join();
+
+    CHECK(received == total);
+    CHECK(ordered);
+    CHECK(q.empty());
+}
+
 // A third thread only ever reads the two indices, so it cannot corrupt the
 // queue - but it can observe a pop and a push between its two loads, and an
 // unsigned subtraction in the wrong order hands it a number near 2^64. The
@@ -619,6 +809,69 @@ void a_watching_thread_never_sees_more_than_capacity() {
     CHECK(ordered.load(std::memory_order_relaxed));
 }
 
+// The same for a watcher of the batch path, where a pop releases several
+// elements with one store and a push publishes several with another, so the
+// window between the observer's two loads can move the count by more than one
+// in either direction.
+void a_watching_thread_never_sees_more_than_capacity_with_batches() {
+    constexpr int total = 200000;
+    constexpr std::size_t batch_size = 3;
+    spscring::ring<std::uint32_t, 4> q;
+    std::atomic<bool> running{true};
+    std::atomic<bool> ordered{true};
+    std::atomic<std::size_t> largest_sample{0};
+
+    std::thread producer([&] {
+        int next = 0;
+        while (next < total) {
+            const std::uint32_t values[batch_size] = {
+                static_cast<std::uint32_t>(next), static_cast<std::uint32_t>(next + 1),
+                static_cast<std::uint32_t>(next + 2)};
+            const std::size_t wanted =
+                std::min(batch_size, static_cast<std::size_t>(total - next));
+            const std::size_t pushed = q.try_push_n(std::begin(values), wanted);
+            if (pushed == 0) std::this_thread::yield();
+            next += static_cast<int>(pushed);
+        }
+    });
+
+    std::thread consumer([&] {
+        int received = 0;
+        std::vector<std::uint32_t> out;
+        while (received < total) {
+            out.clear();
+            const std::size_t got = q.try_pop_n(std::back_inserter(out), batch_size);
+            if (got == 0) {
+                std::this_thread::yield();
+                continue;
+            }
+            for (std::size_t i = 0; i < got; ++i) {
+                if (out[i] != static_cast<std::uint32_t>(received)) {
+                    ordered.store(false, std::memory_order_relaxed);
+                }
+                ++received;
+            }
+        }
+    });
+
+    std::thread watcher([&] {
+        std::size_t largest = 0;
+        while (running.load(std::memory_order_acquire)) {
+            const std::size_t sample = q.size();
+            if (sample > largest) largest = sample;
+        }
+        largest_sample.store(largest, std::memory_order_release);
+    });
+
+    producer.join();
+    consumer.join();
+    running.store(false, std::memory_order_release);
+    watcher.join();
+
+    CHECK(largest_sample.load(std::memory_order_acquire) <= q.capacity());
+    CHECK(ordered.load(std::memory_order_relaxed));
+}
+
 void the_indices_do_not_share_a_cache_line() {
     using small_ring = spscring::ring<int, 4>;
     // Not a behavioural test - a layout one. Each index and the slots get a
@@ -639,20 +892,27 @@ int main() {
     an_empty_queue_gives_nothing();
     it_keeps_order();
     a_full_queue_refuses();
+    the_smallest_capacity_is_one_slot();
     it_wraps_many_times();
     it_survives_the_counter_wrap();
     it_moves_rather_than_copies();
     an_element_lives_from_push_to_pop();
+    a_batch_pop_destroys_every_slot_it_empties();
     a_type_without_a_default_constructor_makes_the_round_trip();
     a_failed_move_leaves_the_element_queued();
     a_batch_straddling_the_end_keeps_order();
     a_full_queue_returns_zero_from_a_batch_push();
+    a_batch_straddles_the_counter_wrap();
     a_throwing_construction_leaves_the_batch_unpublished();
+    a_construction_that_throws_at_once_builds_nothing();
     a_throwing_handover_releases_only_what_was_taken();
+    a_handover_that_throws_at_once_releases_nothing();
     two_threads_lose_nothing_and_reorder_nothing();
     two_threads_carry_batches_in_order();
     a_tiny_queue_still_carries_everything();
+    a_one_slot_queue_carries_batches();
     a_watching_thread_never_sees_more_than_capacity();
+    a_watching_thread_never_sees_more_than_capacity_with_batches();
     the_indices_do_not_share_a_cache_line();
     return harness::report("spscring");
 }
