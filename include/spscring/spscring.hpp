@@ -78,17 +78,19 @@ struct test_access;
 /// reasoning rather than two that can drift apart.
 ///
 /// Every one of those accesses, the access on the other thread it pairs with,
-/// what breaks when it is weakened, and the test that fails when it is. push
-/// stands for try_push and push_n for try_push_n; pop and pop_n likewise.
+/// what breaks when it is weakened, and the test that fails when it is.
+/// emplace stands for try_emplace, which try_push forwards to, so those three
+/// rows are the single-element push; push_n stands for try_push_n, and pop and
+/// pop_n likewise.
 ///
 /// access                   order     pairs with           weakening breaks     test
 /// -----------------------  --------  -------------------  -------------------  ------------------
-/// push    write_.load      relaxed   ours alone           nothing weaker to    already relaxed
+/// emplace write_.load      relaxed   ours alone           nothing weaker to    already relaxed
 ///                                                         ask for
-/// push    read_.load       acquire   pop read_.store      a slot reused        reasoning only
+/// emplace read_.load       acquire   pop read_.store      a slot reused        reasoning only
 ///                                                         before the move out
 ///                                                         of it has finished
-/// push    write_.store     release   pop write_.load      an element read      make race-control,
+/// emplace write_.store     release   pop write_.load      an element read      make race-control,
 ///                                                         before its contents  store variant
 ///                                                         on ARM
 /// push_n  write_.load      relaxed   ours alone           nothing weaker to    already relaxed
@@ -152,9 +154,21 @@ class ring_core {
     ring_core(const ring_core&) = delete;
     ring_core& operator=(const ring_core&) = delete;
 
+    /// Builds the element in its slot from the arguments, so a T that takes
+    /// more than one of them never has to become a temporary that is then moved
+    /// in. try_push is this function with a single argument, which is why the
+    /// two share one copy of the ordering rather than two.
+    ///
     /// Called only by the producing thread.
-    template <typename U, typename = std::enable_if_t<std::is_constructible_v<T, U&&>>>
-    [[nodiscard]] bool try_push(U&& value) {
+    ///
+    /// A full queue refuses before constructing anything, and a constructor
+    /// that throws does so before the store that advertises the slot, so either
+    /// way the queue is left as the consumer last saw it.
+    template <typename... Args>
+    [[nodiscard]] bool try_emplace(Args&&... args) {
+        static_assert(std::is_constructible_v<T, Args&&...>,
+                      "try_emplace builds the element in its slot from these arguments");
+
         // Our own index: nobody else writes it, so a relaxed load is enough.
         const std::size_t write = write_.load(std::memory_order_relaxed);
         // The consumer's index must be acquired: everything it did before
@@ -166,11 +180,19 @@ class ring_core {
         // The slot is raw storage, and the consumer destroyed whatever used to
         // live there before it handed the slot back, so this constructs rather
         // than assigns.
-        ::new (raw_slot(write)) T(std::forward<U>(value));
+        ::new (raw_slot(write)) T(std::forward<Args>(args)...);
         // Release: the element must be visible to the consumer before the index
         // that advertises it. Reversing these two lines is the classic bug.
         write_.store(write + 1, std::memory_order_release);
         return true;
+    }
+
+    /// try_emplace with one argument, and no atomic access of its own.
+    ///
+    /// Called only by the producing thread.
+    template <typename U, typename = std::enable_if_t<std::is_constructible_v<T, U&&>>>
+    [[nodiscard]] bool try_push(U&& value) {
+        return try_emplace(std::forward<U>(value));
     }
 
     /// Builds min(n, free slots) elements in consecutive slots, wrapping past
@@ -281,8 +303,8 @@ class ring_core {
     [[nodiscard]] bool empty() const noexcept { return size() == 0; }
     [[nodiscard]] bool full() const noexcept { return size() == ring_capacity(); }
 
-    /// The pushing end: try_push, try_push_n and capacity(), and nothing that
-    /// belongs to the other side.
+    /// The pushing end: try_emplace, try_push, try_push_n and capacity(), and
+    /// nothing that belongs to the other side.
     ///
     /// It holds a pointer, so the ring has to outlive it; that is a claim the
     /// caller makes and nothing here checks. Move-only, because a handle that
@@ -298,6 +320,11 @@ class ring_core {
         producer(const producer&) = delete;
         producer& operator=(const producer&) = delete;
         ~producer() = default;
+
+        template <typename... Args>
+        [[nodiscard]] bool try_emplace(Args&&... args) {
+            return ring_ != nullptr && ring_->try_emplace(std::forward<Args>(args)...);
+        }
 
         template <typename U, typename = std::enable_if_t<std::is_constructible_v<T, U&&>>>
         [[nodiscard]] bool try_push(U&& value) {

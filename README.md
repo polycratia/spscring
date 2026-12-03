@@ -27,6 +27,7 @@ spscring::ring<message, 4096> queue;   // capacity must be a power of two
 
 // producing thread
 if (!queue.try_push(m)) { /* full: back-pressure is yours to handle */ }
+if (!queue.try_emplace(sequence, payload)) { /* the same refusal, nothing built */ }
 const std::size_t sent = queue.try_push_n(first, n);   // 0 if full
 
 // consuming thread
@@ -50,21 +51,25 @@ describes, and this is a copy of it.
 
 | Access | Order | Pairs with | What weakening breaks | Test that fails |
 |---|---|---|---|---|
-| `try_push`: `write_.load` | relaxed | nothing — nobody else writes `write_` | nothing weaker to ask for | already relaxed |
-| `try_push`: `read_.load` | acquire | `read_.store` in `try_pop` and `try_pop_n` | a slot reused before the consumer's move out of it and its `~T()` have finished | reasoning only |
-| `try_push`: `write_.store` | release | `write_.load` in `try_pop` and `try_pop_n` | an element read before its contents on ARM | `make race-control`, store variant |
+| `try_emplace`: `write_.load` | relaxed | nothing — nobody else writes `write_` | nothing weaker to ask for | already relaxed |
+| `try_emplace`: `read_.load` | acquire | `read_.store` in `try_pop` and `try_pop_n` | a slot reused before the consumer's move out of it and its `~T()` have finished | reasoning only |
+| `try_emplace`: `write_.store` | release | `write_.load` in `try_pop` and `try_pop_n` | an element read before its contents on ARM | `make race-control`, store variant |
 | `try_push_n`: `write_.load` | relaxed | nothing — nobody else writes `write_` | nothing weaker to ask for | already relaxed |
 | `try_push_n`: `read_.load` | acquire | `read_.store` in `try_pop` and `try_pop_n` | slots reused before the consumer's moves out of them have finished | reasoning only |
 | `try_push_n`: `write_.store`, one for the batch | release | `write_.load` in `try_pop` and `try_pop_n` | a half-built batch becomes visible, and its elements before their contents | reasoning only |
 | `try_pop`: `read_.load` | relaxed | nothing — nobody else writes `read_` | nothing weaker to ask for | already relaxed |
-| `try_pop`: `write_.load` | acquire | `write_.store` in `try_push` and `try_push_n` | an element read before its contents on ARM | `make race-control`, load variant |
-| `try_pop`: `read_.store` | release | `read_.load` in `try_push` and `try_push_n` | the producer reuses the slot before the move out of it and `~T()` have finished | reasoning only |
+| `try_pop`: `write_.load` | acquire | `write_.store` in `try_emplace` and `try_push_n` | an element read before its contents on ARM | `make race-control`, load variant |
+| `try_pop`: `read_.store` | release | `read_.load` in `try_emplace` and `try_push_n` | the producer reuses the slot before the move out of it and `~T()` have finished | reasoning only |
 | `try_pop_n`: `read_.load` | relaxed | nothing — nobody else writes `read_` | nothing weaker to ask for | already relaxed |
-| `try_pop_n`: `write_.load` | acquire | `write_.store` in `try_push` and `try_push_n` | a batch read before the contents of its elements | reasoning only |
-| `try_pop_n`: `read_.store`, one for the batch and one more on the throwing path | release | `read_.load` in `try_push` and `try_push_n` | slots reused while the moves out of them are still running | reasoning only |
+| `try_pop_n`: `write_.load` | acquire | `write_.store` in `try_emplace` and `try_push_n` | a batch read before the contents of its elements | reasoning only |
+| `try_pop_n`: `read_.store`, one for the batch and one more on the throwing path | release | `read_.load` in `try_emplace` and `try_push_n` | slots reused while the moves out of them are still running | reasoning only |
 | `size`: `read_.load`, loaded first | acquire | `read_.store` in `try_pop` and `try_pop_n` | loading `write_` first lets an observer's two loads straddle a pop and a push, and the unsigned subtraction hands it a count near 2^64, with `empty()` and `full()` inheriting it | `a_watching_thread_never_sees_more_than_capacity` |
-| `size`: `write_.load`, loaded second | acquire | `write_.store` in `try_push` and `try_push_n` | nothing for the count itself; the acquire is for a caller that reads a slot on the strength of a count | reasoning only |
+| `size`: `write_.load`, loaded second | acquire | `write_.store` in `try_emplace` and `try_push_n` | nothing for the count itself; the acquire is for a caller that reads a slot on the strength of a count | reasoning only |
 | `split`: `split_.exchange` | relaxed | nothing — the exchange is the whole decision | nothing weaker to ask for; `split()` runs before either thread exists | already relaxed |
+
+`try_push` has no row of its own because it makes no access of its own: it is
+`try_emplace` with a single argument and forwards to it, so those three rows are
+the whole single-element push, whichever of the two names a caller uses.
 
 Two rows name a test, and no more. The header offers no way to ask for the wrong
 ordering, which is the point of it, so `tests/race_control.cpp` is a copy of the
@@ -132,6 +137,16 @@ on the slot. So `T` needs no default constructor, and a popped element gives up
 whatever it held as it leaves, instead of sitting in the slot until some later
 push happens to overwrite it.
 
+`try_emplace(args...)` is that same push given the element's constructor
+arguments instead of the element. It builds the `T` where the `T` will live, so
+one that takes two arguments never has to become a temporary that is then moved
+in, and the only move it makes is the move out of its slot on the way out:
+`an_emplaced_element_is_never_moved_in` counts one for an emplaced element and
+two for a pushed temporary. A full queue refuses before constructing anything,
+and a constructor that throws throws before the store that advertises the slot,
+so a refused or a throwing `try_emplace` leaves the queue exactly as the
+consumer last saw it.
+
 The destructor destroys the elements still in `[read_, write_)`. It does that
 with no synchronisation, because none is possible: a queue may be destroyed only
 once both threads are done with it.
@@ -189,11 +204,11 @@ std::thread sender([tx = std::move(tx)]() mutable { tx.try_push(m); });
 if (const auto m = rx.try_pop()) { handle(*m); }
 ```
 
-`producer` has `try_push`, `try_push_n` and `capacity()`; `consumer` has
-`try_pop`, `try_pop_n` and `size()`. Both are move-only, so one handle cannot
-become two, and a moved-from handle refuses: `try_push` returns `false` and
-`try_pop` returns `std::nullopt` rather than touching a ring it no longer points
-at.
+`producer` has `try_emplace`, `try_push`, `try_push_n` and `capacity()`;
+`consumer` has `try_pop`, `try_pop_n` and `size()`. Both are move-only, so one
+handle cannot become two, and a moved-from handle refuses: `try_push` returns
+`false` and `try_pop` returns `std::nullopt` rather than touching a ring it no
+longer points at.
 
 The handles hold a pointer. The ring has to outlive them, which the header says
 and nothing checks. The flag that remembers the split lives in the padding of
@@ -219,29 +234,30 @@ correct baseline you can read in one sitting.
 
 | | |
 |---|---|
-| Implemented | bounded ring for one producer and one consumer, elements constructed on push and destroyed on pop, a single move out per element, no default constructor required of `T`, power-of-two capacity, a heap-allocated variant whose run-time capacity is checked and never rounded, batch push and pop that each publish with one store and wrap past the end of the array, one producer and one consumer handle handed out once by `split()`, indices on cache lines of their own (128 bytes on aarch64 and x86-64, overridable), instantaneous `size` for metrics, safe to sample from a third thread, order kept across the 2^64 index wrap |
+| Implemented | bounded ring for one producer and one consumer, elements constructed on push and destroyed on pop, an element built in its slot from its constructor's arguments by `try_emplace` with `try_push` forwarding to it, a single move out per element, no default constructor required of `T`, power-of-two capacity, a heap-allocated variant whose run-time capacity is checked and never rounded, batch push and pop that each publish with one store and wrap past the end of the array, one producer and one consumer handle handed out once by `split()`, indices on cache lines of their own (128 bytes on aarch64 and x86-64, overridable), instantaneous `size` for metrics, safe to sample from a third thread, order kept across the 2^64 index wrap |
 | Not yet | a blocking wrapper with futex-style waiting |
 
 ## Development
 
 ```bash
-make test          # the three suites under AddressSanitizer and UndefinedBehaviorSanitizer
-make race          # the same three under ThreadSanitizer
+make test          # the four suites under AddressSanitizer and UndefinedBehaviorSanitizer
+make race          # the same four under ThreadSanitizer
 make race-control  # shows that make race can fail
 make demo          # one million messages through a 4096-slot queue
 ```
 
-The three suites are `tests/test_spscring.cpp` (ordering, element lifetimes, the
+The four suites are `tests/test_spscring.cpp` (ordering, element lifetimes, the
 counter wrap, the batch functions, the throwing paths, and the three-thread
-`size()` test), `tests/test_heap_ring.cpp` (what `create` refuses, and a
-run-time capacity carrying two threads' traffic) and `tests/test_split.cpp` (the
-handles, their move-only types, and the layout of the split flag). Each prints
-how many checks it ran; the number is not written down here, because every test
-added changes it and a count in a README that nobody updates is worse than no
-count at all.
+`size()` test), `tests/test_emplace.cpp` (what the arguments of `try_emplace`
+cost, and what a refusal or a throwing constructor leaves behind),
+`tests/test_heap_ring.cpp` (what `create` refuses, and a run-time capacity
+carrying two threads' traffic) and `tests/test_split.cpp` (the handles, their
+move-only types, and the layout of the split flag). Each prints how many checks
+it ran; the number is not written down here, because every test added changes it
+and a count in a README that nobody updates is worse than no count at all.
 
 `make race` is not optional in spirit: ThreadSanitizer is the only one of the
-three that can see a missing acquire or release, and a lock-free queue that has
+four that can see a missing acquire or release, and a lock-free queue that has
 not been through it has not been checked.
 
 A clean ThreadSanitizer run is worth only as much as the tool's teeth, so

@@ -7,9 +7,11 @@ SAN ?= -fsanitize=address,undefined -fno-omit-frame-pointer -g
 test:
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(SAN) tests/test_spscring.cpp -o build/tests
+	$(CXX) $(CXXFLAGS) $(SAN) tests/test_emplace.cpp -o build/tests-emplace
 	$(CXX) $(CXXFLAGS) $(SAN) tests/test_heap_ring.cpp -o build/tests-heap
 	$(CXX) $(CXXFLAGS) $(SAN) tests/test_split.cpp -o build/tests-split
 	./build/tests
+	./build/tests-emplace
 	./build/tests-heap
 	./build/tests-split
 
@@ -18,9 +20,11 @@ test:
 race:
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -O1 -g tests/test_spscring.cpp -o build/tests-tsan
+	$(CXX) $(CXXFLAGS) -fsanitize=thread -O1 -g tests/test_emplace.cpp -o build/tests-emplace-tsan
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -O1 -g tests/test_heap_ring.cpp -o build/tests-heap-tsan
 	$(CXX) $(CXXFLAGS) -fsanitize=thread -O1 -g tests/test_split.cpp -o build/tests-split-tsan
 	./build/tests-tsan
+	./build/tests-emplace-tsan
 	./build/tests-heap-tsan
 	./build/tests-split-tsan
 
