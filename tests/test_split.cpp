@@ -91,6 +91,35 @@ void a_moved_from_handle_refuses() {
     CHECK(moved_rx.try_pop() == 3);
 }
 
+// The consumer handle carries the look as well as the take, and a moved-from
+// one refuses it the same way: a null pointer rather than one into a ring it no
+// longer points at.
+void the_consumer_handle_looks_before_it_takes() {
+    small_ring q;
+
+    auto ends = q.split();
+    CHECK(ends.has_value());
+    if (!ends) return;
+
+    auto tx = std::move(ends->first);
+    auto rx = std::move(ends->second);
+    CHECK(rx.try_front() == nullptr);  // nothing queued yet
+    CHECK(tx.try_push(5));
+
+    const int* const front = rx.try_front();
+    CHECK(front != nullptr);
+    CHECK(front != nullptr && *front == 5);
+    CHECK(rx.size() == 1);  // looking takes nothing
+
+    auto moved_rx = std::move(rx);
+    CHECK(rx.try_front() == nullptr);  // no ring left to look at
+    CHECK(q.size() == 1);
+
+    CHECK(moved_rx.try_front() != nullptr);
+    CHECK(moved_rx.try_pop() == 5);
+    CHECK(q.empty());
+}
+
 // The other way a handle moves: onto a variable that already holds one. The
 // assignment takes the ring over, the source refuses afterwards exactly as a
 // move-constructed-from one does, and the ring the target used to hold is left
@@ -120,6 +149,7 @@ void a_move_assigned_handle_takes_the_ring_over() {
     CHECK(wanted_ends->first.capacity() == 0);  // no ring to ask
     CHECK(!wanted_ends->second.try_pop().has_value());
     CHECK(wanted_ends->second.try_pop_n(drained, 1) == 0);
+    CHECK(wanted_ends->second.try_front() == nullptr);
     CHECK(wanted_ends->second.size() == 0);  // not the one element in `wanted`
 
     CHECK(tx.try_push(7));
@@ -230,6 +260,7 @@ void the_split_flag_costs_no_cache_line() {
 int main() {
     split_hands_out_the_two_ends_once();
     a_moved_from_handle_refuses();
+    the_consumer_handle_looks_before_it_takes();
     a_move_assigned_handle_takes_the_ring_over();
     split_does_not_close_the_ring_s_own_ends();
     two_threads_transfer_through_the_handles();

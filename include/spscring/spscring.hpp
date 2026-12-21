@@ -80,8 +80,8 @@ struct test_access;
 /// Every one of those accesses, the access on the other thread it pairs with,
 /// what breaks when it is weakened, and the test that fails when it is.
 /// emplace stands for try_emplace, which try_push forwards to, so those three
-/// rows are the single-element push; push_n stands for try_push_n, and pop and
-/// pop_n likewise.
+/// rows are the single-element push; push_n stands for try_push_n, and pop,
+/// pop_n and front likewise.
 ///
 /// access                   order     pairs with           weakening breaks     test
 /// -----------------------  --------  -------------------  -------------------  ------------------
@@ -119,6 +119,11 @@ struct test_access;
 /// pop_n   read_.store      release   push read_.load      slots reused while   reasoning only
 ///                                                         the moves out of
 ///                                                         them still run
+/// front   read_.load       relaxed   ours alone           nothing weaker to    already relaxed
+///                                                         ask for
+/// front   write_.load      acquire   push write_.store    an element read      reasoning only
+///                                                         before its contents
+///                                                         on ARM
 /// size    read_.load       acquire,  pop read_.store      loading write_       a_watching_thread_
 ///                          first                          first hands any      never_sees_more_
 ///                                                         observer a count     than_capacity
@@ -286,6 +291,24 @@ class ring_core {
         return count;
     }
 
+    /// The element the next try_pop would hand back, or nullptr when the queue
+    /// is empty - for a consumer that decides from the element whether it can
+    /// handle it yet.
+    ///
+    /// Called only by the consuming thread.
+    ///
+    /// It makes the same two loads as try_pop and no store at all: nothing is
+    /// moved, destroyed or published, so the element is still queued and the
+    /// count is unchanged. The pointer stays valid until this thread's next
+    /// try_pop or try_pop_n, which are the calls that end the element's life.
+    [[nodiscard]] T* try_front() noexcept {
+        const std::size_t read = read_.load(std::memory_order_relaxed);
+        const std::size_t write = write_.load(std::memory_order_acquire);
+
+        if (read == write) return nullptr;  // empty
+        return element(read);
+    }
+
     /// An instantaneous count. Both threads may call it; by the time it returns
     /// it is already history, so it is for metrics and never for control flow.
     ///
@@ -348,8 +371,8 @@ class ring_core {
         Derived* ring_ = nullptr;
     };
 
-    /// The popping end: try_pop, try_pop_n and size(). The same ownership and
-    /// the same refusal as producer.
+    /// The popping end: try_pop, try_pop_n, try_front and size(). The same
+    /// ownership and the same refusal as producer.
     class consumer {
       public:
         consumer(consumer&& other) noexcept : ring_(std::exchange(other.ring_, nullptr)) {}
@@ -369,6 +392,10 @@ class ring_core {
         template <typename OutputIt>
         [[nodiscard]] std::size_t try_pop_n(OutputIt out, std::size_t max) {
             return ring_ == nullptr ? 0 : ring_->try_pop_n(out, max);
+        }
+
+        [[nodiscard]] T* try_front() noexcept {
+            return ring_ == nullptr ? nullptr : ring_->try_front();
         }
 
         [[nodiscard]] std::size_t size() const noexcept {
