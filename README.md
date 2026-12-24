@@ -31,6 +31,7 @@ if (!queue.try_emplace(sequence, payload)) { /* the same refusal, nothing built 
 const std::size_t sent = queue.try_push_n(first, n);   // 0 if full
 
 // consuming thread
+if (const message* next = queue.try_front()) { /* a look: *next is still queued */ }
 if (const auto m = queue.try_pop()) { handle(*m); }
 const std::size_t got = queue.try_pop_n(std::back_inserter(batch), 32);
 
@@ -63,6 +64,8 @@ describes, and this is a copy of it.
 | `try_pop_n`: `read_.load` | relaxed | nothing — nobody else writes `read_` | nothing weaker to ask for | already relaxed |
 | `try_pop_n`: `write_.load` | acquire | `write_.store` in `try_emplace` and `try_push_n` | a batch read before the contents of its elements | reasoning only |
 | `try_pop_n`: `read_.store`, one for the batch and one more on the throwing path | release | `read_.load` in `try_emplace` and `try_push_n` | slots reused while the moves out of them are still running | reasoning only |
+| `try_front`: `read_.load` | relaxed | nothing — nobody else writes `read_` | nothing weaker to ask for | already relaxed |
+| `try_front`: `write_.load` | acquire | `write_.store` in `try_emplace` and `try_push_n` | an element read before its contents on ARM | reasoning only |
 | `size`: `read_.load`, loaded first | acquire | `read_.store` in `try_pop` and `try_pop_n` | loading `write_` first lets an observer's two loads straddle a pop and a push, and the unsigned subtraction hands it a count near 2^64, with `empty()` and `full()` inheriting it | `a_watching_thread_never_sees_more_than_capacity` |
 | `size`: `write_.load`, loaded second | acquire | `write_.store` in `try_emplace` and `try_push_n` | nothing for the count itself; the acquire is for a caller that reads a slot on the strength of a count | reasoning only |
 | `split`: `split_.exchange` | relaxed | nothing — the exchange is the whole decision | nothing weaker to ask for; `split()` runs before either thread exists | already relaxed |
@@ -205,10 +208,12 @@ if (const auto m = rx.try_pop()) { handle(*m); }
 ```
 
 `producer` has `try_emplace`, `try_push`, `try_push_n` and `capacity()`;
-`consumer` has `try_pop`, `try_pop_n` and `size()`. Both are move-only, so one
-handle cannot become two, and a moved-from handle refuses: `try_push` returns
-`false` and `try_pop` returns `std::nullopt` rather than touching a ring it no
-longer points at.
+`consumer` has `try_pop`, `try_pop_n`, `try_front` and `size()`. Both are
+move-only, so one handle cannot become two, and a moved-from handle refuses:
+`try_push` returns `false`, `try_pop` returns `std::nullopt` and `try_front`
+returns `nullptr` rather than touching a ring it no longer points at. The
+pointer `try_front` returns is good until the consumer's next `try_pop` or
+`try_pop_n`; looking moves nothing and stores to neither index.
 
 The handles hold a pointer. The ring has to outlive them, which the header says
 and nothing checks. The flag that remembers the split lives in the padding of
@@ -234,7 +239,7 @@ correct baseline you can read in one sitting.
 
 | | |
 |---|---|
-| Implemented | bounded ring for one producer and one consumer, elements constructed on push and destroyed on pop, an element built in its slot from its constructor's arguments by `try_emplace` with `try_push` forwarding to it, a single move out per element, no default constructor required of `T`, power-of-two capacity, a heap-allocated variant whose run-time capacity is checked and never rounded, batch push and pop that each publish with one store and wrap past the end of the array, one producer and one consumer handle handed out once by `split()`, indices on cache lines of their own (128 bytes on aarch64 and x86-64, overridable), instantaneous `size` for metrics, safe to sample from a third thread, order kept across the 2^64 index wrap |
+| Implemented | bounded ring for one producer and one consumer, elements constructed on push and destroyed on pop, an element built in its slot from its constructor's arguments by `try_emplace` with `try_push` forwarding to it, a single move out per element, a look at the next element without taking it by `try_front`, no default constructor required of `T`, power-of-two capacity, a heap-allocated variant whose run-time capacity is checked and never rounded, batch push and pop that each publish with one store and wrap past the end of the array, one producer and one consumer handle handed out once by `split()`, indices on cache lines of their own (128 bytes on aarch64 and x86-64, overridable), instantaneous `size` for metrics, safe to sample from a third thread, order kept across the 2^64 index wrap |
 | Not yet | a blocking wrapper with futex-style waiting |
 
 ## Development

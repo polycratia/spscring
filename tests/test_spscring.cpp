@@ -93,6 +93,58 @@ void the_smallest_capacity_is_one_slot() {
     CHECK(q.try_pop_n(out, 3) == 0);
 }
 
+// The slots are raw storage, so an empty queue has no element to point at -
+// neither before the first push nor once the last element has been taken.
+void an_empty_queue_has_no_front() {
+    spscring::ring<int, 4> q;
+    CHECK(q.try_front() == nullptr);
+
+    CHECK(q.try_push(1));
+    CHECK(q.try_pop() == 1);
+    CHECK(q.try_front() == nullptr);
+}
+
+// Looking takes nothing: the count stays where it was, a second look finds the
+// same element, and the pop that follows returns the one that was looked at.
+void the_front_is_what_the_next_pop_returns() {
+    spscring::ring<int, 4> q;
+    CHECK(q.try_push(1));
+    CHECK(q.try_push(2));
+
+    const int* const front = q.try_front();
+    CHECK(front != nullptr);
+    CHECK(front != nullptr && *front == 1);
+    CHECK(q.size() == 2);
+    CHECK(q.try_front() == front);
+
+    CHECK(q.try_pop() == 1);
+    const int* const next = q.try_front();
+    CHECK(next != nullptr && *next == 2);
+    CHECK(q.size() == 1);
+}
+
+// The front is found through the same mask as a pop, so it has to step from the
+// last slot of the array to the first along with the queue.
+void the_front_follows_the_queue_across_the_end() {
+    spscring::ring<int, 4> q;
+
+    // Bring both indices to 3, so the next four elements are in slots 3, 0, 1
+    // and 2.
+    for (int i = 0; i < 3; ++i) {
+        CHECK(q.try_push(i));
+        CHECK(q.try_pop() == i);
+    }
+
+    for (int i = 10; i < 14; ++i) CHECK(q.try_push(i));
+    CHECK(q.full());
+    for (int i = 10; i < 14; ++i) {
+        const int* const front = q.try_front();
+        CHECK(front != nullptr && *front == i);
+        CHECK(q.try_pop() == i);
+    }
+    CHECK(q.try_front() == nullptr);
+}
+
 // The indices count forever and are masked at use, so the queue has to survive
 // far more pushes than it has slots.
 void it_wraps_many_times() {
@@ -635,6 +687,42 @@ void two_threads_lose_nothing_and_reorder_nothing() {
     CHECK(q.empty());
 }
 
+// The consumer reads each element in its slot while the producer is still
+// pushing, which is the read try_front's acquire load is there for, and then
+// pops it: the two have to agree on every element.
+void two_threads_agree_on_the_front() {
+    constexpr int total = 100000;
+    spscring::ring<std::uint32_t, 64> q;
+
+    std::thread producer([&] {
+        for (int i = 0; i < total; ++i) {
+            while (!q.try_push(static_cast<std::uint32_t>(i))) std::this_thread::yield();
+        }
+    });
+
+    int received = 0;
+    bool matched = true;
+    bool ordered = true;
+    while (received < total) {
+        const std::uint32_t* const front = q.try_front();
+        if (front == nullptr) {
+            std::this_thread::yield();
+            continue;
+        }
+        const std::uint32_t seen = *front;  // the pop below ends the pointer's life
+        const auto value = q.try_pop();
+        if (!value || *value != seen) matched = false;
+        if (seen != static_cast<std::uint32_t>(received)) ordered = false;
+        ++received;
+    }
+    producer.join();
+
+    CHECK(received == total);
+    CHECK(matched);
+    CHECK(ordered);
+    CHECK(q.try_front() == nullptr);
+}
+
 // The same claim for batches, with the sizes cycling from 1 to 17 so that every
 // batch falls differently against the slots and the two indices meet in a
 // different place each time.
@@ -893,6 +981,9 @@ int main() {
     it_keeps_order();
     a_full_queue_refuses();
     the_smallest_capacity_is_one_slot();
+    an_empty_queue_has_no_front();
+    the_front_is_what_the_next_pop_returns();
+    the_front_follows_the_queue_across_the_end();
     it_wraps_many_times();
     it_survives_the_counter_wrap();
     it_moves_rather_than_copies();
@@ -908,6 +999,7 @@ int main() {
     a_throwing_handover_releases_only_what_was_taken();
     a_handover_that_throws_at_once_releases_nothing();
     two_threads_lose_nothing_and_reorder_nothing();
+    two_threads_agree_on_the_front();
     two_threads_carry_batches_in_order();
     a_tiny_queue_still_carries_everything();
     a_one_slot_queue_carries_batches();
