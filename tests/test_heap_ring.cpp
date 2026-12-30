@@ -1,6 +1,8 @@
 // The heap variant: what create refuses, that a ring whose capacity was a
-// number rather than a template argument carries the same traffic, and that its
-// run-time mask keeps order across the counter wrap and the end of the slots.
+// number rather than a template argument carries the same traffic, that its
+// run-time mask keeps order across the counter wrap and the end of the slots,
+// and that try_front names the right element through all of that and after a
+// pop that threw.
 // The ring tests live in test_spscring.cpp and are unchanged by it.
 #include "spscring/spscring.hpp"
 
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -185,6 +188,127 @@ void a_one_slot_heap_ring_alternates() {
     CHECK(!q->try_pop().has_value());
 }
 
+// A look compares the two indices for equality, not for order, so it has to
+// find the front while write_ has passed zero and read_ has not. The pointer it
+// gave out must also hold while the producer fills every other slot and is then
+// refused.
+void a_look_follows_the_wrap_and_the_slot_end() {
+    using int_ring = spscring::heap_ring<int>;
+
+    const auto q = int_ring::create(4);
+    CHECK(q != nullptr);
+    if (!q) return;
+    spscring::detail::test_access<int_ring>::start_indices_at(*q, SIZE_MAX);
+    CHECK(q->try_front() == nullptr);
+
+    CHECK(q->try_push(10));
+    const int* const front = q->try_front();
+    CHECK(front != nullptr);
+    if (front == nullptr) return;
+    CHECK(*front == 10);
+
+    for (int i = 11; i <= 13; ++i) CHECK(q->try_push(i));
+    CHECK(q->full());
+    CHECK(!q->try_push(14));
+    CHECK(q->try_front() == front);
+    CHECK(*front == 10);
+    CHECK(q->size() == 4);  // no look took anything
+
+    for (int expected = 10; expected <= 13; ++expected) {
+        const int* const next = q->try_front();
+        CHECK(next != nullptr && *next == expected);
+        CHECK(q->try_pop() == expected);
+    }
+    CHECK(q->try_front() == nullptr);
+    CHECK(q->empty());
+}
+
+// A type whose move out of the slot throws for as long as it is armed. The flag
+// is in the element, so a consumer can clear it through try_front.
+struct throws_when_armed {
+    int value = 0;
+    bool armed = false;
+    throws_when_armed(int v, bool a) : value(v), armed(a) {}
+    throws_when_armed(throws_when_armed&& other) : value(other.value), armed(other.armed) {
+        if (other.armed) throw std::runtime_error("armed");
+    }
+    throws_when_armed(const throws_when_armed&) = delete;
+    throws_when_armed& operator=(const throws_when_armed&) = delete;
+};
+
+// A pop whose move throws leaves the element queued, so the pointer from the
+// look before it still names the front. The pointer is to the element and not
+// to a copy, so a change made through it is what the next pop hands back.
+void a_look_outlives_a_pop_that_threw() {
+    const auto q = spscring::heap_ring<throws_when_armed>::create(2);
+    CHECK(q != nullptr);
+    if (!q) return;
+    CHECK(q->try_emplace(1, true));
+    CHECK(q->try_emplace(2, false));
+
+    throws_when_armed* const front = q->try_front();
+    CHECK(front != nullptr);
+    if (front == nullptr) return;
+
+    bool threw = false;
+    try {
+        const auto out = q->try_pop();
+        CHECK(!out.has_value());  // not reached: the move throws
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(q->size() == 2);
+    CHECK(q->try_front() == front);
+    CHECK(front->value == 1);
+
+    front->armed = false;
+    front->value = 7;
+    const auto first = q->try_pop();
+    CHECK(first.has_value() && first->value == 7);
+    const auto second = q->try_pop();
+    CHECK(second.has_value() && second->value == 2);
+    CHECK(q->try_front() == nullptr);
+}
+
+// A batch that throws part way releases what it handed over and no more, so the
+// next look finds the very element that stopped it. That is how a consumer
+// deals with the element and then resumes the batch.
+void a_look_finds_the_element_that_stopped_a_batch() {
+    const auto q = spscring::heap_ring<throws_when_armed>::create(4);
+    CHECK(q != nullptr);
+    if (!q) return;
+    CHECK(q->try_emplace(1, false));
+    CHECK(q->try_emplace(2, false));
+    CHECK(q->try_emplace(3, true));
+    CHECK(q->try_emplace(4, false));
+
+    std::vector<throws_when_armed> out;
+    out.reserve(4);  // so that no move but the handover itself can throw
+    bool threw = false;
+    try {
+        const std::size_t got = q->try_pop_n(std::back_inserter(out), 4);
+        CHECK(got == 0);  // not reached: the third handover throws
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(out.size() == 2);
+    CHECK(q->size() == 2);
+
+    throws_when_armed* const stopped = q->try_front();
+    CHECK(stopped != nullptr);
+    if (stopped == nullptr) return;
+    CHECK(stopped->value == 3);
+    CHECK(stopped->armed);
+    stopped->armed = false;
+
+    CHECK(q->try_pop_n(std::back_inserter(out), 4) == 2);
+    CHECK(out.size() == 4);
+    for (std::size_t i = 0; i < out.size(); ++i) CHECK(out[i].value == static_cast<int>(i) + 1);
+    CHECK(q->try_front() == nullptr);
+}
+
 // The test that matters, on the type that shares every atomic access with the
 // fixed-capacity ring: two real threads, every element accounted for, in order.
 void two_threads_lose_nothing_and_reorder_nothing() {
@@ -218,6 +342,43 @@ void two_threads_lose_nothing_and_reorder_nothing() {
     CHECK(q->empty());
 }
 
+// With one slot no earlier pop can have seen the next element's index, so the
+// look is always the first load to observe it, and reading through the pointer
+// rests on the acquire in try_front rather than on one borrowed from try_pop.
+void a_consumer_that_looks_first_sees_whole_elements() {
+    constexpr int total = 20000;
+    const auto q = spscring::heap_ring<int>::create(1);
+    CHECK(q != nullptr);
+    if (!q) return;
+
+    std::thread producer([&] {
+        for (int i = 0; i < total; ++i) {
+            while (!q->try_push(i)) std::this_thread::yield();
+        }
+    });
+
+    int received = 0;
+    bool looks_agree = true;
+    bool pops_agree = true;
+    while (received < total) {
+        const int* const front = q->try_front();
+        if (front == nullptr) {
+            std::this_thread::yield();
+            continue;
+        }
+        if (*front != received) looks_agree = false;
+        // Only this thread takes elements, so one it has seen is there to pop.
+        if (q->try_pop() != received) pops_agree = false;
+        ++received;
+    }
+    producer.join();
+
+    CHECK(received == total);
+    CHECK(looks_agree);
+    CHECK(pops_agree);
+    CHECK(q->try_front() == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -226,6 +387,10 @@ int main() {
     heap_ring_survives_the_counter_wrap();
     heap_ring_batches_straddle_the_wrap_and_the_slot_end();
     a_one_slot_heap_ring_alternates();
+    a_look_follows_the_wrap_and_the_slot_end();
+    a_look_outlives_a_pop_that_threw();
+    a_look_finds_the_element_that_stopped_a_batch();
     two_threads_lose_nothing_and_reorder_nothing();
+    a_consumer_that_looks_first_sees_whole_elements();
     return harness::report("spscring heap_ring");
 }
